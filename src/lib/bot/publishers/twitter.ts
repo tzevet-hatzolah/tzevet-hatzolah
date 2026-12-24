@@ -1,4 +1,4 @@
-import { TwitterApi, type SendTweetV2Params } from "twitter-api-v2";
+import { ApiResponseError, TwitterApi, type SendTweetV2Params } from "twitter-api-v2";
 import type { BotMessage, PublishResult } from "../types";
 import { formatForPlainText } from "../formatter";
 
@@ -24,9 +24,21 @@ function getClient(): TwitterApi {
 }
 
 async function fetchPhotoBuffer(url: string): Promise<Buffer> {
-  const res = await fetch(url);
-  if (!res.ok) throw new Error(`Failed to fetch photo ${url}: ${res.status}`);
-  return Buffer.from(await res.arrayBuffer());
+  // Telegram file URLs contain the bot token. Never forward fetch errors.
+  const downloadFailed = () => {
+    throw new Error("הורדת תמונה מטלגרם נכשלה");
+  };
+  const res = await fetch(url).catch(downloadFailed);
+  if (!res.ok) throw new Error(`הורדת תמונה מטלגרם נכשלה (HTTP ${res.status})`);
+  return Buffer.from(await res.arrayBuffer().catch(downloadFailed));
+}
+
+function twitterError(stage: string, error: unknown): string {
+  if (!(error instanceof ApiResponseError)) {
+    return error instanceof Error ? `${stage}: ${error.message}` : stage;
+  }
+  const detail = error.data?.detail ?? error.data?.title;
+  return `${stage} (HTTP ${error.code})${typeof detail === "string" ? ": " + detail : ""}`;
 }
 
 function chunk<T>(items: T[], size: number): T[][] {
@@ -41,9 +53,11 @@ export async function publishToTwitter(
   message: BotMessage,
   photoUrls: string[]
 ): Promise<PublishResult> {
+  let stage = "הגדרת חשבון טוויטר";
   try {
     const client = getClient();
     const text = formatForPlainText(message.text);
+    stage = "יצירת פוסט";
 
     if (photoUrls.length === 0) {
       await client.v2.tweet(text);
@@ -51,10 +65,14 @@ export async function publishToTwitter(
     }
 
     // Upload all photos first so a partial failure aborts the whole publish.
+    stage = "העלאת תמונה לטוויטר";
     const mediaIds = await Promise.all(
       photoUrls.map(async (url) => {
         const buf = await fetchPhotoBuffer(url);
-        return client.v1.uploadMedia(buf, { mimeType: "image/jpeg" });
+        return client.v2.uploadMedia(buf, {
+          media_type: "image/jpeg",
+          media_category: "tweet_image",
+        });
       })
     );
 
@@ -77,6 +95,7 @@ export async function publishToTwitter(
         payload.reply = { in_reply_to_tweet_id: previousId };
       }
 
+      stage = `יצירת פוסט ${i + 1}/${total}`;
       const result = await client.v2.tweet(chunkText, payload);
       previousId = result.data.id;
     }
@@ -86,7 +105,7 @@ export async function publishToTwitter(
     return {
       platform: "twitter",
       success: false,
-      error: error instanceof Error ? error.message : String(error),
+      error: twitterError(stage, error),
     };
   }
 }
